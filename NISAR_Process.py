@@ -62,7 +62,7 @@ import h5py
 import numpy as np
 
 # Import uniform_filter to perform spatial averaging (the "multi-looking" process)
-from scipy.ndimage import uniform_filter
+from scipy.ndimage import distance_transform_edt, uniform_filter
 
 # Import rasterio for handling geospatial raster data (reading DEMs and writing GeoTIFFs)
 import rasterio
@@ -792,13 +792,27 @@ def apply_rtc(intensity: np.ndarray, dem_array: np.ndarray, res_x: float, res_y:
     Returns:
         np.ndarray: Terrain-corrected intensity.
     """
-    # Check if DEM array is valid; if not, return the original intensity
+    # Gradient calculations need at least two rows and columns.
     if dem_array.shape[0] < 2 or dem_array.shape[1] < 2:
         # DEM tile too small for a gradient, so leave intensity unchanged.
         return intensity
 
-    # Calculate the gradient (rate of change) in Y and X directions
-    dy, dx = np.gradient(dem_array, res_y, res_x)
+    # Reprojected DEM tiles can contain NaN/NoData cells around their edges.
+    # np.gradient subtracts neighboring cells, so those gaps otherwise emit
+    # RuntimeWarnings and contaminate slopes in nearby valid pixels.
+    dem = np.asarray(dem_array, dtype=np.float32)
+    valid_dem = np.isfinite(dem)
+    if not valid_dem.any():
+        # No terrain information is available for this tile.
+        return intensity
+
+    # Fill gaps only for calculating a stable gradient. The correction itself is
+    # applied only where the original DEM had a valid elevation.
+    nearest_valid = distance_transform_edt(~valid_dem, return_distances=False, return_indices=True)
+    dem_for_gradient = dem[tuple(nearest_valid)]
+
+    # Calculate the gradient (rate of change) in Y and X directions.
+    dy, dx = np.gradient(dem_for_gradient, res_y, res_x)
 
     # Calculate the local slope magnitude: sqrt(slope_x^2 + slope_y^2)
     slope = np.sqrt(dx**2 + dy**2)
@@ -807,8 +821,10 @@ def apply_rtc(intensity: np.ndarray, dem_array: np.ndarray, res_x: float, res_y:
     # We add a tiny epsilon (1e-6) to prevent division by zero
     cos_i = np.cos(np.arctan(slope)) + 1e-6
 
-    # Correct the intensity: intensity / cos(incidence_angle)
-    return intensity / cos_i
+    # Correct only pixels with valid DEM elevations; retain the uncorrected
+    # intensity where the DEM has NoData coverage.
+    corrected = intensity / cos_i
+    return np.where(valid_dem, corrected, intensity)
 
 
 # Convert linear intensity to decibels, leaving invalid values as NaN.
